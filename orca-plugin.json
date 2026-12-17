@@ -2,7 +2,9 @@
   "manifestVersion": 2,
   "id": "omp-quota",
   "name": "OMP Quota",
-  "version": "0.2.0",
+  "publisher": "hoangnguyen0403",
+  "version": "0.2.1",
+  "license": "MIT",
   "description": "Local live OMP quota inspection and status pinning for Orca.",
   "engines": {
     "orca": ">=1.4.248"
