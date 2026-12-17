@@ -1,78 +1,174 @@
 import { assert, hostError, mockHost, mount, test } from 'orca/testing'
-import { buildSyntheticEnvelope } from './fixtures.ts'
+import { buildRealisticOmpRawEnvelope, type RealisticFixtureOptions } from './fixtures.ts'
 import * as panel from './panel'
 import type { QuotaStatePayload } from './protocol.ts'
-import { evaluateEnvelope } from './quota.ts'
-import type { SyntheticFixtureId } from './types.ts'
+import { buildStatusBarSummary, decodeOmpEnvelope, evaluateEnvelope } from './quota.ts'
+import type { QuotaErrorInfo } from './types.ts'
 
-function makePayload(
-  fixtureId: SyntheticFixtureId,
-  refreshCount: number,
-  pinnedKey: string | null,
-  sequence = 1
+function makeLoadedPayload(
+  options: RealisticFixtureOptions & {
+    pinnedKey?: string | null
+    sequence?: number
+    refreshCount?: number
+    stale?: boolean
+    lastError?: QuotaErrorInfo | null
+  } = {}
 ): QuotaStatePayload {
-  const envelope = buildSyntheticEnvelope(fixtureId, undefined, refreshCount)
+  const raw = buildRealisticOmpRawEnvelope(options)
+  const decoded = decodeOmpEnvelope(JSON.stringify(raw))
+  const evaluated = evaluateEnvelope(decoded, options.pinnedKey ?? null, {
+    stale: options.stale,
+    lastError: options.lastError ?? null
+  })
   return {
-    synthetic: true,
-    sequence,
-    fixtureId,
-    refreshCount,
-    evaluated: evaluateEnvelope(envelope, pinnedKey)
+    sequence: options.sequence ?? 1,
+    refreshCount: options.refreshCount ?? 1,
+    hasSnapshot: true,
+    stale: Boolean(options.stale),
+    lastError: options.lastError ?? null,
+    evaluated,
+    statusBar: evaluated.statusBar
   }
 }
 
-test('panel renders synthetic label, pin actions, 0% vs unavailable, and refreshes cleanly', async () => {
-  let fixtureId: SyntheticFixtureId = 'default'
+function makeUnloadedPayload(lastError: QuotaErrorInfo | null = null, sequence = 0): QuotaStatePayload {
+  return {
+    sequence,
+    refreshCount: 0,
+    hasSnapshot: false,
+    stale: false,
+    lastError,
+    evaluated: null,
+    statusBar: buildStatusBarSummary([], null, {
+      hasSnapshot: false,
+      stale: false,
+      lastError
+    })
+  }
+}
+
+test('panel auto-refreshes on first open, renders 5h/weekly block, 0% vs unavailable, and pins cleanly', async () => {
+  let hasSnapshot = false
   let refreshCount = 0
   let pinnedKey: string | null = null
-  let sequence = 1
+  let sequence = 0
 
   const host = mockHost({
     requests: {
-      'quota.getState': () => makePayload(fixtureId, refreshCount, pinnedKey, sequence),
+      'quota.getState': () =>
+        hasSnapshot
+          ? makeLoadedPayload({ refreshCount, pinnedKey, sequence })
+          : makeUnloadedPayload(null, sequence),
       'quota.refresh': () => {
+        hasSnapshot = true
         refreshCount += 1
         sequence += 1
-        fixtureId = 'refreshed'
-        return makePayload(fixtureId, refreshCount, pinnedKey, sequence)
+        return makeLoadedPayload({ refreshCount, pinnedKey, sequence })
       },
       'quota.setPin': ({ pinKey }) => {
         pinnedKey = pinKey
         sequence += 1
-        return makePayload(fixtureId, refreshCount, pinnedKey, sequence)
-      },
-      'quota.setFixture': ({ fixtureId: nextId }) => {
-        fixtureId = nextId
-        sequence += 1
-        return makePayload(fixtureId, refreshCount, pinnedKey, sequence)
+        return makeLoadedPayload({ refreshCount, pinnedKey, sequence })
       }
     }
   })
 
   const view = await mount(panel, { host })
   await view.settled()
-  assert.ok(view.find({ text: 'SYNTHETIC PROTOTYPE' }))
-  assert.ok(view.find({ text: 'OMP Synthetic: 4 reports' }))
+
+  assert.equal(refreshCount, 1)
+  assert.ok(view.find({ text: 'OMP: 5 reports' }))
+  assert.ok(view.find({ text: 'alice@example.test' }))
+  assert.ok(view.find({ text: 'bob@example.test' }))
+  assert.ok(view.find({ text: '100% remaining' }))
   assert.ok(view.find({ text: '0% remaining' }))
   assert.ok(view.find({ text: 'Unavailable' }))
+  assert.ok(view.find({ text: 'Weekly limit exhausted — blocks usage' }))
   assert.ok(view.find({ text: 'Missing identity' }))
   assert.ok(view.find({ text: /reset time missing/ }))
   assert.ok(view.find({ text: 'No reset window' }))
 
-  // Pin the first pinnable account
+  // Synthetic prototype chrome must not appear
+  assert.equal(view.find({ text: /SYNTHETIC/i }), null)
+
+  // Pin the first pinnable account (Alice shared-org, 40% remaining on 7d at refreshCount=1)
   const pinButtons = view.findAll({ role: 'button', text: 'Pin Account' })
-  assert.equal(pinButtons.length, 3)
+  assert.equal(pinButtons.length, 4)
   await view.press(pinButtons[0])
-  assert.ok(view.find({ text: 'OMP Synthetic: 45%' }))
+  assert.ok(view.find({ text: 'OMP: 40%' }))
 
   // Refresh updates state
-  await view.press({ text: 'Refresh Synthetic' })
-  assert.ok(view.find({ text: 'OMP Synthetic: 40%' }))
+  await view.press({ text: 'Refresh' })
+  assert.ok(view.find({ text: 'OMP: 35%' }))
 
-  // Switch to ambiguous fixture
-  await view.select({ label: 'Prototype Fixture (Synthetic Only)' }, 'ambiguous')
-  assert.ok(view.find({ text: 'Ambiguous identity' }))
-  assert.ok(view.find({ text: 'Unpinnable (ambiguous identity)' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('panel distinguishes missing binary from empty snapshot and renders stale + partial banners', async () => {
+  const missingHost = mockHost({
+    requests: {
+      'quota.getState': () =>
+        makeUnloadedPayload({
+          code: 'missing_binary',
+          message: 'OMP executable not found in trusted locations.'
+        })
+    }
+  })
+  const missingView = await mount(panel, { host: missingHost })
+  await missingView.settled()
+  assert.ok(missingView.find({ text: 'OMP Executable Not Found' }))
+  assert.ok(missingView.find({ text: 'OMP: Missing binary' }))
+  await missingView.unmount()
+
+  const stalePartialHost = mockHost({
+    requests: {
+      'quota.getState': () =>
+        makeLoadedPayload({
+          includeInvalidReport: true,
+          stale: true,
+          lastError: { code: 'timeout', message: 'OMP usage command timed out.' }
+        })
+    }
+  })
+  const staleView = await mount(panel, { host: stalePartialHost })
+  await staleView.settled()
+  assert.ok(staleView.find({ text: 'STALE' }))
+  assert.ok(staleView.find({ text: 'PARTIAL (1 invalid)' }))
+  assert.ok(staleView.find({ text: /Stale snapshot retained after refresh error/ }))
+  await staleView.unmount()
+})
+
+test('renders a bounded oversized-response state coherently', async () => {
+  const oversizeError: QuotaErrorInfo = {
+    code: 'output_limit',
+    message: 'Quota view exceeded the panel response size budget.'
+  }
+  let sequence = 1
+  const host = mockHost({
+    requests: {
+      'quota.getState': () => makeUnloadedPayload(oversizeError, sequence),
+      'quota.refresh': () => {
+        sequence += 1
+        return makeUnloadedPayload(oversizeError, sequence)
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  assert.ok(view.find({ text: 'OMP Quota Unavailable' }))
+  assert.ok(view.find({ text: 'OMP: Error' }))
+
+  const retry = view.find({ role: 'button', text: 'Retry' })
+  assert.ok(retry)
+  await view.press(retry)
+  await view.settled()
+  assert.ok(view.find({ text: 'OMP Quota Unavailable' }))
+  assert.ok(view.find({ role: 'button', text: 'Retry' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -89,7 +185,7 @@ test('initial getState rejection offers Retry action that recovers', async () =>
         if (attempts === 1) {
           throw hostError('unavailable', 'Worker temporarily unavailable')
         }
-        return makePayload('default', 0, null, 1)
+        return makeLoadedPayload({ refreshCount: 1, sequence: 1 })
       }
     }
   })
@@ -101,7 +197,7 @@ test('initial getState rejection offers Retry action that recovers', async () =>
   assert.ok(retryBtn)
 
   await view.press(retryBtn)
-  assert.ok(view.find({ text: 'OMP Synthetic: 4 reports' }))
+  assert.ok(view.find({ text: 'OMP: 5 reports' }))
   assert.equal(attempts, 2)
   assert.deepEqual(view.errors, [])
   await view.unmount()
@@ -110,10 +206,16 @@ test('initial getState rejection offers Retry action that recovers', async () =>
 test('late stale response does not overwrite newer quota.updated event', { timeout: 15_000 }, async () => {
   const refreshGate = Promise.withResolvers<QuotaStatePayload>()
   const enteredGate = Promise.withResolvers<void>()
+  let stateCalls = 0
 
   const host = mockHost({
     requests: {
-      'quota.getState': () => makePayload('default', 0, null, 1),
+      'quota.getState': () => {
+        stateCalls += 1
+        return stateCalls === 1
+          ? makeLoadedPayload({ refreshCount: 1, sequence: 1 })
+          : makeLoadedPayload({ refreshCount: 4, sequence: 5 })
+      },
       'quota.refresh': () => {
         enteredGate.resolve()
         return refreshGate.promise
@@ -124,26 +226,18 @@ test('late stale response does not overwrite newer quota.updated event', { timeo
   const view = await mount(panel, { host })
   await view.settled()
 
-  // Start an in-flight refresh that will later resolve with stale sequence 2.
-  // Neither view.press nor view.post may be awaited here: both settle through
-  // mockHost.idle(), which awaits every in-flight host call, so awaiting them
-  // before the mocked request resolves deadlocks.
-  const pressPromise = view.press({ text: 'Refresh Synthetic' })
+  const pressPromise = view.press({ text: 'Refresh' })
   await enteredGate.promise
 
-  // Newer event (sequence 5, refreshCount 4) arrives first. view.post delivers
-  // it to the panel synchronously, then its own settle waits on the refresh.
-  const postPromise = view.post('quota.updated', makePayload('refreshed', 4, null, 5))
+  // Sequence-only invalidation triggers a getState pull at sequence 5 (Refresh #4)
+  const postPromise = view.post('quota.updated', { sequence: 5 })
 
-  // Now the stale refresh response (sequence 2, refreshCount 1) resolves
-  refreshGate.resolve(makePayload('refreshed', 1, null, 2))
+  refreshGate.resolve(makeLoadedPayload({ refreshCount: 2, sequence: 2 }))
   await Promise.all([pressPromise, postPromise])
   await view.settled()
 
-  // Panel must keep the newer state (Refresh #4), not revert to Refresh #1.
-  // The matcher sees joined Text children ("Refresh # 4"), hence \s*.
   assert.ok(view.find({ text: /Refresh #\s*4\b/ }))
-  assert.equal(view.find({ text: /Refresh #\s*1\b/ }), null)
+  assert.equal(view.find({ text: /Refresh #\s*2\b/ }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

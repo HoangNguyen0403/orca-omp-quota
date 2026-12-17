@@ -10,7 +10,6 @@ import {
   read,
   RelativeTime,
   Row,
-  Select,
   Separator,
   set,
   Spinner,
@@ -19,24 +18,12 @@ import {
   type PanelContext
 } from 'orca'
 import type { QuotaStatePayload } from './protocol.ts'
-import type {
-  EvaluatedLimit,
-  EvaluatedReport,
-  SyntheticFixtureId,
-  SyntheticSkippedAccount
-} from './types.ts'
+import type { EvaluatedLimit, EvaluatedReport, ViewSkippedAccount } from './types.ts'
 
 const quotaState = atom<QuotaStatePayload | null>(null)
 const pendingAction = atom<boolean>(false)
 const lastError = atom<string | null>(null)
 let latestSequence = -1
-
-const FIXTURE_OPTIONS: readonly { value: SyntheticFixtureId; label: string }[] = [
-  { value: 'default', label: 'Synthetic: Default (mixed cases)' },
-  { value: 'reordered', label: 'Synthetic: Reordered accounts' },
-  { value: 'refreshed', label: 'Synthetic: Refreshed snapshot' },
-  { value: 'ambiguous', label: 'Synthetic: Ambiguous duplicate' }
-]
 
 function applyIfNewer(payload: QuotaStatePayload): void {
   const seq = typeof payload.sequence === 'number' ? payload.sequence : 0
@@ -47,40 +34,65 @@ function applyIfNewer(payload: QuotaStatePayload): void {
   set(quotaState, payload)
 }
 
-async function runRequest(fn: () => Promise<QuotaStatePayload>): Promise<void> {
+async function runRequest(fn: () => Promise<QuotaStatePayload>): Promise<QuotaStatePayload | null> {
   set(pendingAction, true)
   set(lastError, null)
   try {
     const next = await fn()
     applyIfNewer(next)
+    return next
   } catch (err) {
     set(lastError, err instanceof Error ? err.message : String(err))
+    return null
   } finally {
     set(pendingAction, false)
+  }
+}
+
+async function initializePanel(): Promise<void> {
+  const initial = await runRequest(() => plugin.request('quota.getState'))
+  if (initial && !initial.hasSnapshot && !initial.lastError) {
+    await runRequest(() => plugin.request('quota.refresh'))
   }
 }
 
 export function setup(ctx: PanelContext): void {
   latestSequence = -1
   ctx.subscriptions.push(
-    plugin.on('quota.updated', (payload) => {
-      applyIfNewer(payload)
+    plugin.on('quota.updated', (event) => {
+      if (typeof event?.sequence === 'number' && event.sequence > latestSequence) {
+        void runRequest(() => plugin.request('quota.getState'))
+      }
     })
   )
-  void runRequest(() => plugin.request('quota.getState'))
+  void initializePanel()
 }
 
-function formatIdentitySummary(report: EvaluatedReport): string {
+function getReportDisplayTitle(report: EvaluatedReport): string {
   const m = report.metadata
-  const parts: string[] = []
-  if (m.email) parts.push(`Email: ${m.email}`)
-  if (m.accountId) parts.push(`Account: ${m.accountId}`)
-  if (m.orgName) parts.push(`Org: ${m.orgName}`)
-  if (m.orgId) parts.push(`Org ID: ${m.orgId}`)
-  if (m.projectId) parts.push(`Project: ${m.projectId}`)
-  if (m.subscriptionPlan) parts.push(`Plan: ${m.subscriptionPlan}`)
-  if (m.planType) parts.push(`Type: ${m.planType}`)
-  return parts.length > 0 ? parts.join(' | ') : 'No identity metadata in report'
+  return m.email ?? m.accountId ?? m.projectId ?? m.orgId ?? report.provider
+}
+
+function formatIdentitySubtitle(report: EvaluatedReport): string {
+  const m = report.metadata
+  const parts: string[] = [report.provider]
+  if (m.orgName) {
+    parts.push(m.orgId ? `${m.orgName} (${m.orgId})` : m.orgName)
+  } else if (m.orgId) {
+    parts.push(`Org: ${m.orgId}`)
+  }
+  if (m.accountId && m.email) {
+    parts.push(`Account: ${m.accountId}`)
+  }
+  if (m.projectId) {
+    parts.push(`Project: ${m.projectId}`)
+  }
+  if (m.subscriptionPlan) {
+    parts.push(m.planType ? `${m.subscriptionPlan} (${m.planType})` : m.subscriptionPlan)
+  } else if (m.planType) {
+    parts.push(`Plan: ${m.planType}`)
+  }
+  return parts.join(' · ')
 }
 
 function formatAvailabilityLabel(limit: EvaluatedLimit): string {
@@ -97,7 +109,22 @@ function availabilityTone(limit: EvaluatedLimit): 'danger' | 'warning' | 'succes
   return 'success'
 }
 
+function formatRawAmount(limit: EvaluatedLimit): string {
+  const unitSuffix = limit.unit ? ` ${limit.unit}` : ''
+  if (typeof limit.used === 'number' && typeof limit.limit === 'number') {
+    return `${limit.used} / ${limit.limit}${unitSuffix}`
+  }
+  if (typeof limit.remaining === 'number') {
+    return `${limit.remaining}${unitSuffix} remaining`
+  }
+  if (limit.unit) {
+    return `Unit: ${limit.unit} (raw usage unavailable)`
+  }
+  return 'Raw usage unavailable'
+}
+
 function renderResetInfo(limit: EvaluatedLimit) {
+  const label = limit.windowLabel ?? (limit.durationMs ? `${Math.round(limit.durationMs / 3_600_000)}h` : undefined)
   if (limit.resetState === 'no-window') {
     return (
       <Text muted size="xs">
@@ -108,21 +135,31 @@ function renderResetInfo(limit: EvaluatedLimit) {
   if (limit.resetState === 'missing-reset' || typeof limit.resetsAt !== 'number') {
     return (
       <Text tone="warning" size="xs">
-        {limit.durationLabel
-          ? `Window (${limit.durationLabel}) — reset time missing`
-          : 'Window present — reset time missing'}
+        {label ? `Window (${label}) — reset time missing` : 'Window present — reset time missing'}
       </Text>
     )
   }
   return (
-    <Text muted size="xs">
-      Resets <RelativeTime at={limit.resetsAt} />
-      {limit.durationLabel ? ` (${limit.durationLabel})` : ''}
+    <Text tone={limit.resetPassed ? 'warning' : undefined} muted={!limit.resetPassed} size="xs">
+      {limit.resetPassed ? 'Reset passed ' : 'Resets '}
+      <RelativeTime at={limit.resetsAt} />
+      {limit.resetLabel ? ` (${limit.resetLabel})` : label ? ` (${label})` : ''}
     </Text>
   )
 }
 
-function renderSkippedList(title: string, items: readonly SyntheticSkippedAccount[]) {
+function skippedCategoryLabel(category: ViewSkippedAccount['category']): string {
+  switch (category) {
+    case 'no-usage':
+      return 'No usage in current window'
+    case 'disabled':
+      return 'Credential disabled'
+    case 'org-policy':
+      return 'Rejected by organization policy'
+  }
+}
+
+function renderSkippedList(title: string, items: readonly ViewSkippedAccount[]) {
   if (items.length === 0) {
     return (
       <Card title={title}>
@@ -142,7 +179,7 @@ function renderSkippedList(title: string, items: readonly SyntheticSkippedAccoun
               {item.label ? ` — ${item.label}` : ''}
             </Text>
             <Text muted size="xs">
-              {item.reason}
+              {skippedCategoryLabel(item.category)}
             </Text>
           </Row>
         ))}
@@ -154,37 +191,82 @@ function renderSkippedList(title: string, items: readonly SyntheticSkippedAccoun
 export default function Panel() {
   const state = read(quotaState)
   const busy = read(pendingAction)
-  const error = read(lastError)
+  const requestError = read(lastError)
 
   if (!state) {
     return (
       <Stack gap="md">
         <Row justify="between" align="center">
           <Heading level={2}>OMP Quota</Heading>
-          <Badge tone="accent">SYNTHETIC PROTOTYPE</Badge>
+          <Badge tone="neutral">LOCAL OMP</Badge>
         </Row>
-        {error ? (
+        {requestError ? (
           <Stack gap="sm">
             <Text tone="danger" size="sm">
-              {error}
+              {requestError}
             </Text>
             <Button
               icon="refresh"
               size="sm"
               disabled={busy}
-              onPress={() => void runRequest(() => plugin.request('quota.getState'))}
+              onPress={() => void initializePanel()}
             >
               Retry
             </Button>
           </Stack>
         ) : (
           <Row gap="sm" align="center">
-            <Spinner label="Loading synthetic quota snapshot" />
+            <Spinner label="Loading OMP quota" />
             <Text muted size="sm">
-              Loading synthetic snapshot...
+              Loading OMP quota...
             </Text>
           </Row>
         )}
+      </Stack>
+    )
+  }
+
+  if (!state.hasSnapshot || !state.evaluated) {
+    const errInfo = state.lastError
+    const isMissingBinary = errInfo?.code === 'missing_binary'
+    return (
+      <Stack gap="md">
+        <Row justify="between" align="center" wrap>
+          <Heading level={2}>OMP Quota</Heading>
+          <Badge tone={state.statusBar.tone}>{state.statusBar.text}</Badge>
+        </Row>
+        <Card
+          description={
+            errInfo
+              ? errInfo.message
+              : 'No quota snapshot loaded yet. Refresh to query local OMP.'
+          }
+        >
+          <Stack gap="sm">
+            <Text weight="semibold" size="sm">
+              {isMissingBinary ? 'OMP Executable Not Found' : 'OMP Quota Unavailable'}
+            </Text>
+            {isMissingBinary ? (
+              <Text muted size="xs">
+                Install OMP in a standard location or set an absolute executable path in OMP Quota
+                plugin settings.
+              </Text>
+            ) : null}
+            {requestError ? (
+              <Text tone="danger" size="xs">
+                {requestError}
+              </Text>
+            ) : null}
+            <Button
+              icon="refresh"
+              size="sm"
+              disabled={busy}
+              onPress={() => void runRequest(() => plugin.request('quota.refresh'))}
+            >
+              {errInfo ? 'Retry' : 'Refresh'}
+            </Button>
+          </Stack>
+        </Card>
       </Stack>
     )
   }
@@ -195,20 +277,29 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between" align="center" wrap>
         <Heading level={2}>OMP Quota</Heading>
-        <Badge tone="accent">SYNTHETIC PROTOTYPE</Badge>
+        <Row gap="xs" align="center">
+          {state.stale ? <Badge tone="warning">STALE</Badge> : null}
+          {evaluated.partial ? (
+            <Badge tone="warning">
+              {`PARTIAL (${evaluated.invalidReportCount} invalid)`}
+            </Badge>
+          ) : null}
+        </Row>
       </Row>
 
-      <Card
-        title="Synthetic Status Summary"
-        description="Synthetic-only local prototype. No live OMP CLI, credentials, network, or polling."
-      >
+      <Card title="Quota Summary">
         <Stack gap="sm">
           <Row justify="between" align="center" wrap>
             <Badge tone={evaluated.statusBar.tone}>{evaluated.statusBar.text}</Badge>
             <Text muted size="xs">
-              Refresh #{state.refreshCount} · Generated <RelativeTime at={evaluated.generatedAt} />
+              Refresh #{state.refreshCount} · Snapshot <RelativeTime at={evaluated.generatedAt} />
             </Text>
           </Row>
+          {state.stale && state.lastError ? (
+            <Text tone="warning" size="xs">
+              Stale snapshot retained after refresh error: {state.lastError.message}
+            </Text>
+          ) : null}
           <Row gap="xs" wrap>
             <Button
               icon="refresh"
@@ -216,7 +307,7 @@ export default function Panel() {
               disabled={busy}
               onPress={() => void runRequest(() => plugin.request('quota.refresh'))}
             >
-              Refresh Synthetic
+              {state.stale ? 'Retry Refresh' : 'Refresh'}
             </Button>
             {evaluated.pinnedKey !== null ? (
               <Button
@@ -229,20 +320,9 @@ export default function Panel() {
               </Button>
             ) : null}
           </Row>
-          <Select
-            label="Prototype Fixture (Synthetic Only)"
-            value={state.fixtureId}
-            disabled={busy}
-            options={FIXTURE_OPTIONS}
-            onChange={(value) =>
-              void runRequest(() =>
-                plugin.request('quota.setFixture', { fixtureId: value as SyntheticFixtureId })
-              )
-            }
-          />
-          {error ? (
+          {requestError ? (
             <Text tone="danger" size="xs">
-              {error}
+              {requestError}
             </Text>
           ) : null}
         </Stack>
@@ -252,8 +332,8 @@ export default function Panel() {
 
       {evaluated.reports.length === 0 ? (
         <EmptyState
-          title="No synthetic reports"
-          description="Select a prototype fixture or refresh to generate synthetic quota reports."
+          title="No quota reports"
+          description="OMP returned no active quota reports in this snapshot."
           icon="gauge"
         />
       ) : (
@@ -261,12 +341,18 @@ export default function Panel() {
           {evaluated.reports.map((report, idx) => (
             <Card
               key={`${report.pinKey ?? 'unidentified'}-${report.provider}-${idx}`}
-              title={report.provider}
-              description={formatIdentitySummary(report)}
             >
               <Stack gap="sm">
+                <Stack gap="xs">
+                  <Text weight="semibold" size="sm">
+                    {getReportDisplayTitle(report)}
+                  </Text>
+                  <Text muted size="xs">
+                    {formatIdentitySubtitle(report)}
+                  </Text>
+                </Stack>
                 <Row justify="between" align="center" wrap>
-                  <Row gap="xs" align="center">
+                  <Row gap="xs" align="center" wrap>
                     {report.identityStatus === 'missing' ? (
                       <Badge tone="warning">Missing identity</Badge>
                     ) : null}
@@ -274,6 +360,9 @@ export default function Panel() {
                       <Badge tone="warning">Ambiguous identity</Badge>
                     ) : null}
                     {report.isPinned ? <Badge tone="accent">Pinned</Badge> : null}
+                    <Text muted size="xs">
+                      Fetched <RelativeTime at={report.fetchedAt} />
+                    </Text>
                   </Row>
                   {report.canPin && report.pinKey ? (
                     <Button
@@ -299,12 +388,23 @@ export default function Panel() {
                   )}
                 </Row>
 
+                {report.weeklyBlock?.blocked ? (
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone="danger">Weekly limit exhausted — blocks usage</Badge>
+                    {typeof report.weeklyBlock.weeklyResetsAt === 'number' ? (
+                      <Text muted size="xs">
+                        Weekly resets <RelativeTime at={report.weeklyBlock.weeklyResetsAt} />
+                      </Text>
+                    ) : null}
+                  </Row>
+                ) : null}
+
                 <Stack gap="xs">
                   {report.limits.map((limit) => (
                     <Stack key={limit.id} gap="xs">
                       <Row justify="between" align="center" wrap>
                         <Text size="sm" weight="medium">
-                          {limit.label} ({limit.scope})
+                          {limit.label} ({limit.scopeLabel})
                         </Text>
                         <Badge tone={availabilityTone(limit)}>
                           {formatAvailabilityLabel(limit)}
@@ -319,11 +419,7 @@ export default function Panel() {
                       ) : null}
                       <Row justify="between" align="center" wrap>
                         <Text muted size="xs">
-                          {typeof limit.used === 'number' && typeof limit.limit === 'number'
-                            ? `${limit.used} / ${limit.limit}${limit.unit ? ` ${limit.unit}` : ''}`
-                            : limit.unit
-                              ? `Unit: ${limit.unit} (raw usage unavailable)`
-                              : 'Raw usage unavailable'}
+                          {formatRawAmount(limit)}
                         </Text>
                         {renderResetInfo(limit)}
                       </Row>
@@ -336,8 +432,11 @@ export default function Panel() {
         </Stack>
       )}
 
-      {renderSkippedList('Accounts Without Usage (Synthetic)', evaluated.accountsWithoutUsage)}
-      {renderSkippedList('Disabled Credentials (Synthetic)', evaluated.disabledCredentials)}
+      {renderSkippedList('Accounts Without Usage', evaluated.accountsWithoutUsage)}
+      {renderSkippedList('Disabled Credentials', evaluated.disabledCredentials)}
+      {evaluated.orgPolicyRejectedAccounts.length > 0
+        ? renderSkippedList('Organization Policy Rejected', evaluated.orgPolicyRejectedAccounts)
+        : null}
     </Stack>
   )
 }

@@ -1,35 +1,44 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { buildSyntheticEnvelope } from './fixtures.ts'
+import { classifyError, createOmpRunner, isCancelledError, type OmpRunner } from './omp-cli.ts'
 import type { QuotaStatePayload } from './protocol.ts'
-import { canPinReport, evaluateEnvelope } from './quota.ts'
-import type { SyntheticFixtureId, SyntheticReportEnvelope } from './types.ts'
+import {
+  buildStatusBarSummary,
+  canPinReport,
+  decodeOmpEnvelope,
+  evaluateEnvelope,
+  isValidPinKey
+} from './quota.ts'
+import type { DecodedEnvelopeResult, QuotaErrorInfo } from './types.ts'
 
-const STORAGE_KEY = 'ompQuotaSyntheticState'
+const STORAGE_KEY = 'ompQuotaState'
 const STATUS_ITEM_ID = 'omp-quota-status'
+const SETTING_EXECUTABLE_PATH = 'ompExecutablePath'
+export const MAX_IPC_RESPONSE_BYTES = 240 * 1024
+const SETTINGS_READ_ERROR: QuotaErrorInfo = {
+  code: 'nonzero_exit',
+  message: 'OMP plugin settings could not be read; refusing to discover or run OMP.'
+}
 
 interface StoredWorkerState {
-  fixtureId: SyntheticFixtureId
   refreshCount: number
   pinnedKey: string | null
   sequence: number
 }
 
-const DEFAULT_STATE: StoredWorkerState = {
-  fixtureId: 'default',
+interface AuthoritativeState {
+  initialized: boolean
+  refreshCount: number
+  pinnedKey: string | null
+  sequence: number
+  decoded: DecodedEnvelopeResult | null
+  stale: boolean
+  lastError: QuotaErrorInfo | null
+}
+
+const DEFAULT_STORED_STATE: StoredWorkerState = {
   refreshCount: 0,
   pinnedKey: null,
   sequence: 0
-}
-
-const ALLOWED_FIXTURE_IDS: readonly SyntheticFixtureId[] = [
-  'default',
-  'reordered',
-  'refreshed',
-  'ambiguous'
-]
-
-function isFixtureId(value: unknown): value is SyntheticFixtureId {
-  return typeof value === 'string' && (ALLOWED_FIXTURE_IDS as readonly string[]).includes(value)
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -41,21 +50,22 @@ function invalidParams(message: string): Error & { code: string } {
 }
 
 /**
- * Reads persisted worker state, intentionally ignoring any legacy `customEnvelope`
- * field so arbitrary stored envelopes can never render or affect runtime state.
+ * Reads persisted worker state. Only stores pin digest, sequence, and refreshCount;
+ * never persists raw snapshots or identities, and ignores legacy synthetic pin keys.
  */
 async function readStoredState(orca: OrcaWorkerApi): Promise<StoredWorkerState> {
   const raw = await orca.storage.get(STORAGE_KEY)
   if (!isPlainObject(raw)) {
-    return { ...DEFAULT_STATE }
+    return { ...DEFAULT_STORED_STATE }
   }
   return {
-    fixtureId: isFixtureId(raw.fixtureId) ? raw.fixtureId : 'default',
     refreshCount:
-      typeof raw.refreshCount === 'number' && Number.isFinite(raw.refreshCount) && raw.refreshCount >= 0
+      typeof raw.refreshCount === 'number' &&
+      Number.isFinite(raw.refreshCount) &&
+      raw.refreshCount >= 0
         ? Math.floor(raw.refreshCount)
         : 0,
-    pinnedKey: typeof raw.pinnedKey === 'string' && raw.pinnedKey.length > 0 ? raw.pinnedKey : null,
+    pinnedKey: isValidPinKey(raw.pinnedKey) ? raw.pinnedKey : null,
     sequence:
       typeof raw.sequence === 'number' && Number.isFinite(raw.sequence) && raw.sequence >= 0
         ? Math.floor(raw.sequence)
@@ -67,24 +77,8 @@ async function writeStoredState(orca: OrcaWorkerApi, state: StoredWorkerState): 
   await orca.storage.set(STORAGE_KEY, state as unknown as Record<string, never>)
 }
 
-function resolveEnvelope(state: StoredWorkerState): SyntheticReportEnvelope {
-  return buildSyntheticEnvelope(state.fixtureId, undefined, state.refreshCount)
-}
-
-function buildPayload(state: StoredWorkerState): QuotaStatePayload {
-  const envelope = resolveEnvelope(state)
-  const evaluated = evaluateEnvelope(envelope, state.pinnedKey)
-  return {
-    synthetic: true,
-    sequence: state.sequence,
-    fixtureId: state.fixtureId,
-    refreshCount: state.refreshCount,
-    evaluated
-  }
-}
-
 async function syncStatusBar(orca: OrcaWorkerApi, payload: QuotaStatePayload): Promise<void> {
-  const { text, tooltip, tone } = payload.evaluated.statusBar
+  const { text, tooltip, tone } = payload.statusBar
   try {
     await orca.host.call('statusBar.update', {
       id: STATUS_ITEM_ID,
@@ -92,15 +86,68 @@ async function syncStatusBar(orca: OrcaWorkerApi, payload: QuotaStatePayload): P
       tooltip,
       tone
     })
-  } catch (err) {
-    orca.log(
-      `statusBar.update failed (isolated): ${err instanceof Error ? err.message : String(err)}`
-    )
+  } catch {
+    orca.log('statusBar.update failed (isolated)')
+  }
+}
+
+function boundPayload(payload: QuotaStatePayload, pinnedKey: string | null): QuotaStatePayload {
+  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') <= MAX_IPC_RESPONSE_BYTES) {
+    return payload
+  }
+  const oversizeError: QuotaErrorInfo = {
+    code: 'output_limit',
+    message: 'Quota view exceeded the panel response size budget.'
+  }
+  return {
+    sequence: payload.sequence,
+    refreshCount: payload.refreshCount,
+    hasSnapshot: false,
+    stale: false,
+    lastError: oversizeError,
+    evaluated: null,
+    statusBar: buildStatusBarSummary([], pinnedKey, {
+      hasSnapshot: false,
+      stale: false,
+      lastError: oversizeError
+    })
+  }
+}
+
+let activeRunner: OmpRunner | null = null
+let activeDeactivateHook: (() => void) | null = null
+
+export async function deactivate(): Promise<void> {
+  activeDeactivateHook?.()
+  activeDeactivateHook = null
+  const runner = activeRunner
+  activeRunner = null
+  if (runner) {
+    await runner.dispose()
   }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  const runner = createOmpRunner()
+  activeRunner = runner
+
+  let deactivated = false
+  activeDeactivateHook = () => {
+    deactivated = true
+  }
+
   let writeQueue: Promise<void> = Promise.resolve()
+  let inFlightRefresh: Promise<QuotaStatePayload> | null = null
+
+  let authoritative: AuthoritativeState = {
+    initialized: false,
+    refreshCount: 0,
+    pinnedKey: null,
+    sequence: 0,
+    decoded: null,
+    stale: false,
+    lastError: null
+  }
 
   const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = writeQueue.then(fn, fn)
@@ -111,40 +158,167 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  const commitAndPublish = async (
-    current: StoredWorkerState,
-    nextFields: Omit<StoredWorkerState, 'sequence'>
-  ): Promise<QuotaStatePayload> => {
-    // Derive from the record read inside this serialized mutation; a shared
-    // in-memory counter could hand a stale snapshot a later sequence.
-    const next: StoredWorkerState = {
-      ...nextFields,
-      sequence: current.sequence + 1
+  const ensureInitialized = async (): Promise<AuthoritativeState> => {
+    if (!authoritative.initialized) {
+      const stored = await readStoredState(orca)
+      authoritative = {
+        ...authoritative,
+        initialized: true,
+        refreshCount: stored.refreshCount,
+        pinnedKey: stored.pinnedKey,
+        sequence: stored.sequence
+      }
     }
-    await writeStoredState(orca, next)
-    const payload = buildPayload(next)
-    await syncStatusBar(orca, payload)
-    orca.panels.post('quota.updated', payload)
+    return authoritative
+  }
+
+  const buildPayload = (state: AuthoritativeState): QuotaStatePayload => {
+    if (state.decoded === null) {
+      return boundPayload(
+        {
+          sequence: state.sequence,
+          refreshCount: state.refreshCount,
+          hasSnapshot: false,
+          stale: false,
+          lastError: state.lastError,
+          evaluated: null,
+          statusBar: buildStatusBarSummary([], state.pinnedKey, {
+            hasSnapshot: false,
+            stale: false,
+            lastError: state.lastError
+          })
+        },
+        state.pinnedKey
+      )
+    }
+
+    const evaluated = evaluateEnvelope(state.decoded, state.pinnedKey, {
+      stale: state.stale,
+      lastError: state.lastError
+    })
+    return boundPayload(
+      {
+        sequence: state.sequence,
+        refreshCount: state.refreshCount,
+        hasSnapshot: true,
+        stale: state.stale,
+        lastError: state.lastError,
+        evaluated,
+        statusBar: evaluated.statusBar
+      },
+      state.pinnedKey
+    )
+  }
+
+  const commitAndPublish = async (
+    current: AuthoritativeState,
+    nextFields: Omit<AuthoritativeState, 'initialized' | 'sequence'>
+  ): Promise<QuotaStatePayload> => {
+    if (deactivated) {
+      return buildPayload(current)
+    }
+
+    const nextSequence = current.sequence + 1
+    const nextStored: StoredWorkerState = {
+      refreshCount: nextFields.refreshCount,
+      pinnedKey: nextFields.pinnedKey,
+      sequence: nextSequence
+    }
+    const nextAuthoritative: AuthoritativeState = {
+      initialized: true,
+      sequence: nextSequence,
+      ...nextFields
+    }
+
+    // Storage commit must succeed BEFORE in-memory authoritative state is replaced or events emitted.
+    await writeStoredState(orca, nextStored)
+    authoritative = nextAuthoritative
+
+    const payload = buildPayload(nextAuthoritative)
+    if (!deactivated) {
+      await syncStatusBar(orca, payload)
+      if (!deactivated) {
+        orca.panels.post('quota.updated', { sequence: nextAuthoritative.sequence })
+      }
+    }
     return payload
   }
 
-  const runRefresh = (): Promise<QuotaStatePayload> =>
-    serialize(async () => {
-      const current = await readStoredState(orca)
-      return commitAndPublish(current, {
-        fixtureId: 'refreshed',
-        refreshCount: current.refreshCount + 1,
-        pinnedKey: current.pinnedKey
+  const runRefresh = (): Promise<QuotaStatePayload> => {
+    if (inFlightRefresh !== null) {
+      return inFlightRefresh
+    }
+
+    const refreshTask = (async (): Promise<QuotaStatePayload> => {
+      let configuredPath: unknown
+      let settingsReadFailed = false
+      try {
+        configuredPath = await orca.settings.get(SETTING_EXECUTABLE_PATH)
+      } catch {
+        settingsReadFailed = true
+      }
+
+      let decoded: DecodedEnvelopeResult | null = null
+      let fetchError: QuotaErrorInfo | null = null
+      let wasCancelled = false
+
+      if (settingsReadFailed) {
+        // Fail closed: never fall back to default discovery after a settings read
+        // failure, and never expose the raw host error.
+        fetchError = SETTINGS_READ_ERROR
+        orca.log('OMP usage fetch skipped (settings read failed)')
+      } else {
+        try {
+          const rawJson = await runner.fetchUsage(configuredPath)
+          decoded = decodeOmpEnvelope(rawJson)
+        } catch (err) {
+          if (deactivated || isCancelledError(err)) {
+            wasCancelled = true
+          } else {
+            fetchError = classifyError(err)
+            orca.log(`OMP usage fetch failed (${fetchError.code})`)
+          }
+        }
+      }
+
+      return serialize(async () => {
+        const current = await ensureInitialized()
+        if (deactivated || wasCancelled) {
+          return buildPayload(current)
+        }
+
+        if (decoded !== null) {
+          return commitAndPublish(current, {
+            refreshCount: current.refreshCount + 1,
+            pinnedKey: current.pinnedKey,
+            decoded,
+            stale: false,
+            lastError: null
+          })
+        }
+
+        return commitAndPublish(current, {
+          refreshCount: current.refreshCount,
+          pinnedKey: current.pinnedKey,
+          decoded: current.decoded,
+          stale: current.decoded !== null,
+          lastError: fetchError
+        })
       })
+    })().finally(() => {
+      if (inFlightRefresh === refreshTask) {
+        inFlightRefresh = null
+      }
     })
 
-  // Read-only: never mutates storage, never calls statusBar.update, never posts events.
-  orca.panels.handle('quota.getState', async () => {
-    await writeQueue
-    // Stamp the snapshot's own persisted sequence so a read that returns an
-    // older record can never look newer to the panel's stale-response guard.
-    return buildPayload(await readStoredState(orca))
-  })
+    inFlightRefresh = refreshTask
+    return refreshTask
+  }
+
+  // Read-only: never spawns OMP, never mutates storage, never calls statusBar.update.
+  orca.panels.handle('quota.getState', async () =>
+    serialize(async () => buildPayload(await ensureInitialized()))
+  )
 
   orca.panels.handle('quota.refresh', async () => runRefresh())
 
@@ -159,39 +333,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     const pinKey = input.pinKey === '' ? null : input.pinKey
 
     return serialize(async () => {
-      const current = await readStoredState(orca)
+      const current = await ensureInitialized()
       if (pinKey !== null) {
-        const envelope = resolveEnvelope(current)
-        if (!canPinReport(envelope, pinKey)) {
-          throw invalidParams('Cannot pin missing or ambiguous synthetic identity.')
+        if (current.decoded === null || !canPinReport(current.decoded, pinKey)) {
+          throw invalidParams('Cannot pin missing, unloaded, or ambiguous identity.')
         }
       }
       return commitAndPublish(current, {
-        fixtureId: current.fixtureId,
         refreshCount: current.refreshCount,
-        pinnedKey: pinKey
-      })
-    })
-  })
-
-  orca.panels.handle('quota.setFixture', async (input) => {
-    if (
-      !isPlainObject(input) ||
-      !Object.keys(input).every((k) => k === 'fixtureId') ||
-      !isFixtureId(input.fixtureId)
-    ) {
-      throw invalidParams(
-        `quota.setFixture expects an allowlisted fixtureId (${ALLOWED_FIXTURE_IDS.join(', ')}) with no extra fields.`
-      )
-    }
-    const fixtureId = input.fixtureId
-
-    return serialize(async () => {
-      const current = await readStoredState(orca)
-      return commitAndPublish(current, {
-        fixtureId,
-        refreshCount: current.refreshCount,
-        pinnedKey: current.pinnedKey
+        pinnedKey: pinKey,
+        decoded: current.decoded,
+        stale: current.stale,
+        lastError: current.lastError
       })
     })
   })
@@ -200,8 +353,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     await runRefresh()
   })
 
+  // Sync status bar on activation from persisted pin/initial state WITHOUT spawning OMP.
   void serialize(async () => {
-    const state = await readStoredState(orca)
-    await syncStatusBar(orca, buildPayload(state))
+    const current = await ensureInitialized()
+    if (!deactivated) {
+      await syncStatusBar(orca, buildPayload(current))
+    }
   }).catch(() => undefined)
 }

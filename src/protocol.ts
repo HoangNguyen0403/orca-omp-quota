@@ -1,32 +1,30 @@
-import type {
-  EvaluatedEnvelope,
-  SyntheticFixtureId
-} from './types.ts'
+import type { EvaluatedEnvelope, QuotaErrorInfo, StatusBarSummary } from './types.ts'
 
 export interface QuotaStatePayload {
-  synthetic: true
   sequence: number
-  fixtureId: SyntheticFixtureId
   refreshCount: number
-  evaluated: EvaluatedEnvelope
+  hasSnapshot: boolean
+  stale: boolean
+  lastError: QuotaErrorInfo | null
+  evaluated: EvaluatedEnvelope | null
+  statusBar: StatusBarSummary
+}
+
+export interface QuotaUpdatedEvent {
+  sequence: number
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Returns the current evaluated synthetic quota state. */
+    /** Returns the current in-memory quota state without spawning OMP. */
     'quota.getState': { output: QuotaStatePayload }
-    /** Refreshes the synthetic snapshot and updates the status item. */
+    /** Runs a bounded live OMP usage fetch (sharing any in-flight fetch) and updates status. */
     'quota.refresh': { output: QuotaStatePayload }
-    /** Pins or unpins an account by its stable provider/identity/tenant key. */
+    /** Pins or unpins an account by its opaque stable digest key. */
     'quota.setPin': { input: { pinKey: string | null }; output: QuotaStatePayload }
-    /** Prototype-only: switches between allowlisted built-in synthetic fixtures. */
-    'quota.setFixture': {
-      input: { fixtureId: SyntheticFixtureId }
-      output: QuotaStatePayload
-    }
   }
   interface PluginPanelEvents {
-    /** Pushed to open panels whenever synthetic state or pin selection changes. */
-    'quota.updated': QuotaStatePayload
+    /** Sequence-only invalidation pushed to open panels (<= 256 KiB IPC limit). */
+    'quota.updated': QuotaUpdatedEvent
   }
 }

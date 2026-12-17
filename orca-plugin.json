@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "omp-quota",
-  "name": "OMP Quota (Synthetic)",
-  "version": "0.1.0",
-  "description": "Standalone synthetic-only Orca prototype for OMP quota inspection and status pinning.",
+  "name": "OMP Quota",
+  "version": "0.2.0",
+  "description": "Local live OMP quota inspection and status pinning for Orca.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -14,7 +14,7 @@
     "panels": [
       {
         "id": "omp-quota",
-        "title": "OMP Quota (Synthetic)",
+        "title": "OMP Quota",
         "icon": "gauge",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -23,23 +23,35 @@
     "commands": [
       {
         "id": "refresh",
-        "title": "OMP Quota (Synthetic): Refresh Snapshot"
+        "title": "OMP Quota: Refresh"
       }
     ],
     "statusBarItems": [
       {
         "id": "omp-quota-status",
-        "text": "OMP Synthetic: --",
+        "text": "OMP: --",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "OMP Quota (Synthetic prototype) — click to refresh synthetic snapshot; open details in sidebar",
+        "tooltip": "OMP Quota — click to refresh; open details in sidebar",
         "command": "refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "ompExecutablePath",
+        "type": "string",
+        "title": "OMP Executable Path",
+        "description": "Optional absolute path to the local omp executable when it is not installed in a standard trusted location.",
+        "default": ""
       }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }
