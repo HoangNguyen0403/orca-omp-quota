@@ -1,18 +1,16 @@
 # OMP Quota
 
-Orca plugin (`omp-quota`, `v0.2.0`) for inspecting live local `omp usage --json --no-extensions` quota reports and pinning an account summary to the Orca status bar.
+OMP Quota is an independent, MIT-licensed Orca plugin for viewing local Oh My Pi quota reports and pinning a summary to the Orca status bar. It is not affiliated with or endorsed by Orca or Oh My Pi.
 
-## Installation (Private GitHub, Tag-Pinned)
+## Installation
 
-Install the tag-pinned release from GitHub via the **Orca Plugins UI** (Install from Git / GitHub) or the Orca CLI:
+Install from the [Orca Community directory](https://orca.dev/plugins/hoangnguyen0403/orca-omp-quota) once listed, or install the public release directly:
 
 ```sh
-orca plugin install HoangNguyen0403/orca-omp-quota@v0.2.0
+orca plugin install HoangNguyen0403/orca-omp-quota@v0.2.1
 ```
 
-- **Private repository access**: Your host Git credentials must have read access to `HoangNguyen0403/orca-omp-quota`.
-- **Trusted-worker approval**: Installing and enabling the plugin requires explicit user approval because `execution: "trusted-worker"` runs the plugin worker in a Node.js process on your Orca host with your user account's machine access.
-- **Distribution scope**: Distributed via tag-pinned GitHub install only; no Orca marketplace or public catalog availability is promised.
+Orca asks for explicit trusted-worker approval: the worker runs on your Orca host with your user account's machine access. Opening the sidebar or requesting a refresh runs `omp usage --json --no-extensions` locally. OMP may contact your configured providers. The plugin does not send telemetry or show account labels in the status bar.
 
 ## Features
 
@@ -65,4 +63,6 @@ node --import /Applications/Orca.app/Contents/Resources/app.asar.unpacked/resour
 
 - Offline tests use deterministic fake `omp` executables and synthetic `.test` fixtures (`src/fixtures.ts`); process-group lifecycle tests use harmless local fixture processes and a bounded start/signal handshake rather than adversarial payloads.
 - Live behavior is scoped to local macOS (`darwin`) execution; non-macOS hosts are unsupported/unverified in live use.
-- No background polling, desktop notifications, account switching, quota resets, native Usage integration, multi-host support, or marketplace distribution.
+- No background polling, desktop notifications, account switching, quota resets, native Usage integration, or multi-host support.
+
+See [LICENSE](LICENSE) for the MIT license.
