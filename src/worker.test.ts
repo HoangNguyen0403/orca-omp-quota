@@ -1,251 +1,515 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { BASE_EPOCH, buildRealisticOmpRawEnvelope, createFakeOmpScript } from './fixtures.ts'
+import panelCheck from './panel.check.ts'
 import * as main from './worker'
 
-test('worker refreshes synthetic state via command, getState does not update status, and status bar omits personal identity', async () => {
-  const host = mockHost()
-  const worker = await mountWorker(main, { host })
+test('activation does not spawn OMP, command/panel refresh fetches live JSON, and status bar omits identity', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-test-'))
+  try {
+    const countFile = path.join(tmpDir, 'calls.txt')
+    const raw0 = buildRealisticOmpRawEnvelope({ refreshCount: 0 })
+    const raw1 = buildRealisticOmpRawEnvelope({ refreshCount: 1 })
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-fake',
+      `#!${process.execPath}
+const fs = require('node:fs');
+let n = 0;
+try { n = Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8').trim()) || 0; } catch {}
+n += 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+const payload = n === 1 ? ${JSON.stringify(raw0)} : ${JSON.stringify(raw1)};
+process.stdout.write(JSON.stringify(payload));
+`
+    )
 
-  // mountWorker resolves without awaiting activate()'s fire-and-forget initial
-  // status sync, so flush it through the serialized write queue before sampling;
-  // the read-only assertion below is measured against a quiescent worker.
-  await worker.request('quota.getState')
-  const callsBeforeGetState = worker.host.callsOf('statusBar.update').length
-  const initial = await worker.request('quota.getState')
-  assert.equal(initial.synthetic, true)
-  assert.equal(initial.refreshCount, 0)
-  assert.equal(initial.evaluated.reports.length, 4)
-  // getState is read-only and must NOT call statusBar.update
-  assert.equal(worker.host.callsOf('statusBar.update').length, callsBeforeGetState)
+    const host = mockHost({ settings: { ompExecutablePath: fakeOmp } })
+    const worker = await mountWorker(main, { host })
 
-  const north = initial.evaluated.reports.find((r) => r.metadata.accountId === 'acct-north-101')
-  assert.ok(north?.pinKey)
+    // No child spawned on activation or getState
+    await worker.request('quota.getState')
+    await assert.rejects(() => readFile(countFile, 'utf8'))
 
-  const pinned = await worker.request('quota.setPin', { pinKey: north.pinKey })
-  assert.equal(pinned.evaluated.statusBar.text, 'OMP Synthetic: 45%')
-  assert.equal(worker.posts.length, 1)
-  assert.equal(worker.posts[0].event, 'quota.updated')
+    const callsBeforeGetState = worker.host.callsOf('statusBar.update').length
+    const initial = await worker.request('quota.getState')
+    assert.equal(initial.hasSnapshot, false)
+    assert.equal(initial.statusBar.text, 'OMP: --')
+    assert.equal(worker.host.callsOf('statusBar.update').length, callsBeforeGetState)
 
-  // Trigger refresh via status-item command ingress
-  await worker.command('refresh')
-  const afterRefresh = await worker.request('quota.getState')
-  assert.equal(afterRefresh.refreshCount, 1)
-  assert.equal(afterRefresh.fixtureId, 'refreshed')
-  assert.equal(afterRefresh.evaluated.statusBar.text, 'OMP Synthetic: 40%')
-  // Refreshed raw used/limit agrees with fractional remaining (40% remaining -> 60000/100000 used)
-  const refreshedNorth = afterRefresh.evaluated.reports.find(
-    (r) => r.metadata.accountId === 'acct-north-101'
-  )!
-  const daily = refreshedNorth.limits.find((l) => l.id === 'tok-daily')!
-  assert.equal(daily.remainingFraction, 0.4)
-  assert.equal(daily.used, 60000)
-  assert.equal(daily.limit, 100000)
+    // Trigger refresh via status-item command ingress
+    await worker.command('refresh')
+    const afterFirst = await worker.request('quota.getState')
+    assert.equal(afterFirst.hasSnapshot, true)
+    assert.equal(afterFirst.refreshCount, 1)
+    assert.equal(afterFirst.evaluated?.reports.length, 5)
 
-  // Verify statusBar.update calls never contain personal identities
-  const statusCalls = worker.host.callsOf('statusBar.update') as Array<{
-    text?: string
-    tooltip?: string
-  }>
-  assert.ok(statusCalls.length >= 2)
-  for (const params of statusCalls) {
-    const combined = `${params.text ?? ''} ${params.tooltip ?? ''}`
-    assert.equal(combined.includes('shared.team@alpha.example.test'), false)
-    assert.equal(combined.includes('acct-north-101'), false)
-    assert.equal(combined.includes('North Research Org'), false)
-    assert.equal(combined.includes('proj-north-1'), false)
+    // Pin Alice's shared-org Codex account (45% remaining on 7d)
+    const aliceShared = afterFirst.evaluated!.reports.find(
+      (r) => r.metadata.email === 'alice@example.test' && r.metadata.orgId === 'org-shared-1'
+    )!
+    assert.ok(aliceShared.pinKey?.startsWith('pin_v2_'))
+    const pinned = await worker.request('quota.setPin', { pinKey: aliceShared.pinKey })
+    assert.equal(pinned.statusBar.text, 'OMP: 45%')
+
+    // Second refresh via panel request
+    const afterSecond = await worker.request('quota.refresh')
+    assert.equal(afterSecond.refreshCount, 2)
+    assert.equal(afterSecond.statusBar.text, 'OMP: 40%')
+
+    // Storage must NEVER contain raw snapshots or personal identities
+    const persistedJson = JSON.stringify(host.data().storage)
+    assert.equal(persistedJson.includes('alice@example.test'), false)
+    assert.equal(persistedJson.includes('codex-shared-acct'), false)
+    assert.equal(persistedJson.includes('cred-slot-alice'), false)
+
+    // Status bar calls must NEVER contain personal identities
+    const statusCalls = worker.host.callsOf('statusBar.update') as Array<{
+      text?: string
+      tooltip?: string
+    }>
+    for (const params of statusCalls) {
+      const combined = `${params.text ?? ''} ${params.tooltip ?? ''}`
+      assert.equal(combined.includes('alice@example.test'), false)
+      assert.equal(combined.includes('codex-shared-acct'), false)
+      assert.equal(combined.includes('Shared Workspace'), false)
+    }
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
   }
-
-  // Missing or ambiguous identity cannot be pinned
-  const missingReport = afterRefresh.evaluated.reports.find((r) => r.identityStatus === 'missing')
-  assert.equal(missingReport?.canPin, false)
-
-  await worker.request('quota.setFixture', { fixtureId: 'ambiguous' })
-  const ambState = await worker.request('quota.getState')
-  const dup = ambState.evaluated.reports.find((r) => r.identityStatus === 'ambiguous')
-  assert.ok(dup?.pinKey)
-  await assert.rejects(() => worker.request('quota.setPin', { pinKey: dup.pinKey }), {
-    code: 'invalid_params'
-  })
-
-  assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
 })
 
-test('ignores legacy stored customEnvelope and rejects unknown fixtureId or extra envelope input', async () => {
+test('ignores legacy synthetic pinKey and legacy customEnvelope in storage', async () => {
   const host = mockHost({
     storage: {
+      ompQuotaState: {
+        refreshCount: 2,
+        pinnedKey: '["provider-alpha.example.test","acct-north-101"]',
+        sequence: 3
+      },
       ompQuotaSyntheticState: {
         fixtureId: 'default',
-        refreshCount: 0,
-        pinnedKey: null,
-        customEnvelope: {
-          synthetic: true,
-          source: 'prototype-fixture',
-          generatedAt: 123,
-          reports: [
-            {
-              provider: 'injected-legacy.example.test',
-              fetchedAt: 123,
-              limits: []
-            }
-          ],
-          accountsWithoutUsage: [],
-          disabledCredentials: []
-        }
+        customEnvelope: { reports: [{ provider: 'legacy' }] }
       }
     }
   })
   const worker = await mountWorker(main, { host })
-
   const state = await worker.request('quota.getState')
-  assert.equal(
-    state.evaluated.reports.some((r) => r.provider === 'injected-legacy.example.test'),
-    false
-  )
-  assert.equal(state.evaluated.reports.length, 4)
-
-  const beforeStorage = JSON.stringify(host.data().storage)
-
-  // Reject unknown fixtureId before writing
-  await assert.rejects(
-    () => worker.request('quota.setFixture', { fixtureId: 'bogus' as never }),
-    { code: 'invalid_params' }
-  )
-  assert.equal(JSON.stringify(host.data().storage), beforeStorage)
-
-  // Reject extra customEnvelope property before writing
-  await assert.rejects(
-    () =>
-      worker.request('quota.setFixture', {
-        fixtureId: 'reordered',
-        customEnvelope: { reports: [] }
-      } as never),
-    { code: 'invalid_params' }
-  )
-  assert.equal(JSON.stringify(host.data().storage), beforeStorage)
-
-  // Valid allowlisted fixture selection works
-  const reordered = await worker.request('quota.setFixture', { fixtureId: 'reordered' })
-  assert.equal(reordered.fixtureId, 'reordered')
-  assert.equal(reordered.evaluated.reports[0].metadata.accountId, 'beta-op-404')
-
+  assert.equal(state.hasSnapshot, false)
+  assert.equal(state.statusBar.pinResolution, 'unloaded')
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
-test('serializes overlapping command refresh, panel refresh, and pin writes in monotonic status order', async () => {
-  const host = mockHost()
-  const worker = await mountWorker(main, { host })
+test('shares single in-flight fetch across concurrent command and panel refresh, and serializes with setPin', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-conc-'))
+  try {
+    const countFile = path.join(tmpDir, 'calls.txt')
+    const raw = buildRealisticOmpRawEnvelope()
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-conc',
+      `#!${process.execPath}
+const fs = require('node:fs');
+let n = 0;
+try { n = Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8').trim()) || 0; } catch {}
+n += 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+setTimeout(() => {
+  process.stdout.write(${JSON.stringify(JSON.stringify(raw))});
+}, 50);
+`
+    )
 
-  const initial = await worker.request('quota.getState')
-  const north = initial.evaluated.reports.find((r) => r.metadata.accountId === 'acct-north-101')!
+    const host = mockHost({ settings: { ompExecutablePath: fakeOmp } })
+    const worker = await mountWorker(main, { host })
 
-  // Fire overlapping pin + command refresh + panel refresh concurrently
-  const [pinRes, , panelRefreshRes] = await Promise.all([
-    worker.request('quota.setPin', { pinKey: north.pinKey }),
-    worker.command('refresh'),
-    worker.request('quota.refresh')
-  ])
+    // Concurrent command refresh + panel refresh share ONE child spawn
+    const [, panelRes] = await Promise.all([
+      worker.command('refresh'),
+      worker.request('quota.refresh')
+    ])
+    assert.equal(panelRes.refreshCount, 1)
+    const calls = Number((await readFile(countFile, 'utf8')).trim())
+    assert.equal(calls, 1)
 
-  assert.ok(pinRes.sequence < panelRefreshRes.sequence)
-  assert.equal(panelRefreshRes.refreshCount, 2)
-  assert.equal(panelRefreshRes.evaluated.statusBar.text, 'OMP Synthetic: 35%')
+    const alice = panelRes.evaluated!.reports.find(
+      (r) => r.metadata.email === 'alice@example.test' && r.metadata.orgId === 'org-shared-1'
+    )!
+    const pinRes = await worker.request('quota.setPin', { pinKey: alice.pinKey })
+    assert.ok(pinRes.sequence > panelRes.sequence)
 
-  // Check statusBar.update sequence: after pin (45%), then refresh #1 (40%), then refresh #2 (35%)
-  const statusTexts = (
-    worker.host.callsOf('statusBar.update') as Array<{ text?: string }>
-  ).map((c) => c.text)
-  const idx45 = statusTexts.lastIndexOf('OMP Synthetic: 45%')
-  const idx40 = statusTexts.lastIndexOf('OMP Synthetic: 40%')
-  const idx35 = statusTexts.lastIndexOf('OMP Synthetic: 35%')
-  assert.ok(idx45 !== -1 && idx40 !== -1 && idx35 !== -1)
-  assert.ok(idx45 < idx40 && idx40 < idx35)
-
-  assert.deepEqual(worker.refusals, [])
-  await worker.deactivate()
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
 })
 
-test('isolates statusBar.update rejection from authoritative state, responses, and panel posts', async () => {
-  const host = mockHost({
-    results: {
-      'statusBar.update': hostError('unavailable', 'Desktop status bar unavailable')
+test('retains last valid snapshot in memory with stale state on global fetch failure', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-stale-'))
+  try {
+    const flagFile = path.join(tmpDir, 'fail.flag')
+    const raw = buildRealisticOmpRawEnvelope({ now: BASE_EPOCH })
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-stale',
+      `#!${process.execPath}
+const fs = require('node:fs');
+if (fs.existsSync(${JSON.stringify(flagFile)})) {
+  process.stderr.write('SECRET_STDERR_SHOULD_NOT_LEAK');
+  process.exit(1);
+}
+process.stdout.write(${JSON.stringify(JSON.stringify(raw))});
+`
+    )
+
+    const host = mockHost({ settings: { ompExecutablePath: fakeOmp } })
+    const worker = await mountWorker(main, { host })
+
+    const first = await worker.request('quota.refresh')
+    assert.equal(first.stale, false)
+    assert.equal(first.evaluated?.generatedAt, BASE_EPOCH)
+
+    // Enable failure on next refresh
+    await createFakeOmpScript(tmpDir, 'fail.flag', '1')
+    const second = await worker.request('quota.refresh')
+    assert.equal(second.hasSnapshot, true)
+    assert.equal(second.stale, true)
+    assert.equal(second.lastError?.code, 'nonzero_exit')
+    assert.equal(second.lastError?.message.includes('SECRET_STDERR_SHOULD_NOT_LEAK'), false)
+    assert.equal(second.evaluated?.generatedAt, BASE_EPOCH)
+    assert.equal(second.statusBar.text.includes('(Stale)'), true)
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('isolates statusBar.update rejection from authoritative state and panel posts', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-iso-'))
+  try {
+    const raw = buildRealisticOmpRawEnvelope()
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-iso',
+      `#!${process.execPath}
+process.stdout.write(${JSON.stringify(JSON.stringify(raw))});
+`
+    )
+
+    const host = mockHost({
+      settings: { ompExecutablePath: fakeOmp },
+      results: {
+        'statusBar.update': () => {
+          throw hostError('unavailable', 'Status bar unavailable')
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+
+    const res = await worker.request('quota.refresh')
+    assert.equal(res.hasSnapshot, true)
+    assert.equal(res.refreshCount, 1)
+    assert.equal(worker.posts.length, 1)
+    assert.equal(worker.posts[0].event, 'quota.updated')
+    assert.deepEqual(worker.posts[0].payload, { sequence: res.sequence })
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('storage write failure leaves authoritative state, sequence, and events unchanged', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-storerr-'))
+  try {
+    const raw = buildRealisticOmpRawEnvelope()
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-storerr',
+      `#!${process.execPath}
+process.stdout.write(${JSON.stringify(JSON.stringify(raw))});
+`
+    )
+
+    let failStorageSet = false
+    const host = mockHost({
+      settings: { ompExecutablePath: fakeOmp },
+      results: {
+        'storage.set': () => {
+          if (failStorageSet) {
+            throw hostError('action_failed', 'Disk full')
+          }
+          return { ok: true }
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+
+    const okRes = await worker.request('quota.refresh')
+    assert.equal(okRes.sequence, 1)
+    const postsBefore = worker.posts.length
+
+    failStorageSet = true
+    await assert.rejects(() => worker.request('quota.refresh'), { code: 'action_failed' })
+
+    const afterFail = await worker.request('quota.getState')
+    assert.equal(afterFail.sequence, 1)
+    assert.equal(afterFail.refreshCount, 1)
+    assert.equal(worker.posts.length, postsBefore)
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('settings read failure fails closed without default discovery and preserves a stale snapshot', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-settings-'))
+  try {
+    const countFile = path.join(tmpDir, 'calls.txt')
+    const raw = buildRealisticOmpRawEnvelope({ now: BASE_EPOCH })
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-settings',
+      `#!${process.execPath}
+const fs = require('node:fs');
+let n = 0;
+try { n = Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8').trim()) || 0; } catch {}
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n + 1));
+process.stdout.write(${JSON.stringify(JSON.stringify(raw))});
+`
+    )
+
+    let settingsMode: 'path' | 'fail' = 'fail'
+    const host = mockHost({
+      results: {
+        'settings.get': () => {
+          if (settingsMode === 'fail') {
+            throw hostError('unavailable', 'RAW_SETTINGS_BACKEND_DETAIL')
+          }
+          return { settings: { ompExecutablePath: fakeOmp } }
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const originalUserInfo = os.userInfo
+
+    try {
+      // A settings read failure must not fall back to OS default discovery.
+      Object.defineProperty(os, 'userInfo', {
+        configurable: true,
+        value: () => {
+          throw new Error('default account lookup must not run after a settings failure')
+        }
+      })
+      const failedFresh = await worker.request('quota.refresh')
+      assert.equal(failedFresh.hasSnapshot, false)
+      assert.equal(failedFresh.lastError?.code, 'nonzero_exit')
+      assert.equal(
+        failedFresh.lastError?.message,
+        'OMP plugin settings could not be read; refusing to discover or run OMP.'
+      )
+      assert.equal(failedFresh.lastError?.message.includes('RAW_SETTINGS_BACKEND_DETAIL'), false)
+      await assert.rejects(() => readFile(countFile, 'utf8'))
+
+      // A successful read with a concrete path executes normally again.
+      settingsMode = 'path'
+      Object.defineProperty(os, 'userInfo', { configurable: true, value: originalUserInfo })
+      const loaded = await worker.request('quota.refresh')
+      assert.equal(loaded.hasSnapshot, true)
+      assert.equal(loaded.refreshCount, 1)
+      assert.equal(Number((await readFile(countFile, 'utf8')).trim()), 1)
+
+      // A later failure keeps the last snapshot stale and never re-spawns.
+      settingsMode = 'fail'
+      Object.defineProperty(os, 'userInfo', {
+        configurable: true,
+        value: () => {
+          throw new Error('default account lookup must not run after a settings failure')
+        }
+      })
+      const stale = await worker.request('quota.refresh')
+      assert.equal(stale.hasSnapshot, true)
+      assert.equal(stale.stale, true)
+      assert.equal(stale.evaluated?.generatedAt, BASE_EPOCH)
+      assert.equal(stale.lastError?.code, 'nonzero_exit')
+      assert.equal(
+        stale.lastError?.message,
+        'OMP plugin settings could not be read; refusing to discover or run OMP.'
+      )
+      assert.equal(Number((await readFile(countFile, 'utf8')).trim()), 1)
+      assert.equal(worker.posts.at(-1)?.event, 'quota.updated')
+      assert.deepEqual(worker.posts.at(-1)?.payload, { sequence: stale.sequence })
+    } finally {
+      Object.defineProperty(os, 'userInfo', { configurable: true, value: originalUserInfo })
     }
-  })
-  const worker = await mountWorker(main, { host })
 
-  const state = await worker.request('quota.getState')
-  const north = state.evaluated.reports.find((r) => r.metadata.accountId === 'acct-north-101')!
-
-  const pinned = await worker.request('quota.setPin', { pinKey: north.pinKey })
-  assert.equal(pinned.evaluated.pinnedKey, north.pinKey)
-
-  const refreshed = await worker.request('quota.refresh')
-  assert.equal(refreshed.refreshCount, 1)
-  assert.equal(refreshed.evaluated.statusBar.text, 'OMP Synthetic: 40%')
-
-  await worker.command('refresh')
-  const finalState = await worker.request('quota.getState')
-  assert.equal(finalState.refreshCount, 2)
-  assert.equal(worker.posts.length, 3)
-
-  await worker.deactivate()
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
 })
 
-test('delayed storage read across a refresh cannot stamp a stale snapshot with the newer sequence', async () => {
-  const seededState = { fixtureId: 'default', refreshCount: 0, pinnedKey: null, sequence: 0 }
-  const host = mockHost({ storage: { ompQuotaSyntheticState: seededState } })
-  const worker = await mountWorker(main, { host })
-
-  // Flush activate()'s initial read and status sync so the responders installed
-  // below only observe the refresh under test.
-  assert.equal((await worker.request('quota.getState')).sequence, 0)
-
-  const staleSnapshot = structuredClone(seededState)
-
-  // storage.get answers from the live store except for one deliberately delayed
-  // read that was already in flight before the refresh wrote its record.
-  const delayedRead = Promise.withResolvers<{ value: unknown }>()
-  const staleReadEntered = Promise.withResolvers<void>()
-  let delayNextRead = false
-  // mockHost validates host-call params against the host API before dispatch.
-  host.respond('storage.get', async ({ key }) => {
-    if (delayNextRead) {
-      delayNextRead = false
-      staleReadEntered.resolve()
-      return delayedRead.promise
+test('bounds an oversized response below the IPC ceiling and emits a compact invalidation', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-oversize-'))
+  try {
+    const base = buildRealisticOmpRawEnvelope({ now: BASE_EPOCH })
+    const baseReport = base.reports[0] as Record<string, unknown>
+    const reports: unknown[] = []
+    for (let i = 0; i < 140; i += 1) {
+      const clone = structuredClone(baseReport) as {
+        metadata: Record<string, unknown>
+      }
+      clone.metadata.email = `oversize-user-${i}@example.test`
+      clone.metadata.credentialId = `oversize-cred-${i}`
+      clone.metadata.orgName = `Oversize Org ${i} ${'n'.repeat(2000)}`
+      reports.push(clone)
     }
-    return { value: host.data().storage[key] ?? null }
-  })
+    const oversizedRaw = { ...base, reports }
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(oversizedRaw), 'utf8') > 256 * 1024,
+      'fixture must cross the real response ceiling'
+    )
 
-  // The refresh has durably written its record once statusBar.update runs.
-  const refreshCommitted = Promise.withResolvers<void>()
-  host.respond('statusBar.update', async () => {
-    refreshCommitted.resolve()
-    return { ok: true as const }
-  })
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-oversize',
+      `#!${process.execPath}
+process.stdout.write(${JSON.stringify(JSON.stringify(oversizedRaw))});
+`
+    )
 
-  delayNextRead = true
-  const staleGet = worker.request('quota.getState')
-  await staleReadEntered.promise
+    const host = mockHost({ settings: { ompExecutablePath: fakeOmp } })
+    const worker = await mountWorker(main, { host })
 
-  const refresh = worker.request('quota.refresh')
-  await refreshCommitted.promise
+    const bounded = await worker.request('quota.refresh')
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= main.MAX_IPC_RESPONSE_BYTES
+    )
+    assert.equal(bounded.hasSnapshot, false)
+    assert.equal(bounded.evaluated, null)
+    assert.equal(bounded.lastError?.code, 'output_limit')
+    assert.equal(bounded.statusBar.text, 'OMP: Error')
 
-  // Resolve the older read only after the newer record (sequence 1) is stored.
-  delayedRead.resolve({ value: staleSnapshot })
+    const invalidation = worker.posts.at(-1)
+    assert.equal(invalidation?.event, 'quota.updated')
+    assert.deepEqual(invalidation?.payload, { sequence: bounded.sequence })
+    assert.ok(JSON.stringify(invalidation?.payload).length < 100)
 
-  const [stale, refreshed] = await Promise.all([staleGet, refresh])
-  assert.equal(stale.sequence, 0)
-  assert.equal(stale.refreshCount, 0)
-  assert.ok(stale.sequence < refreshed.sequence)
-  assert.equal(refreshed.sequence, 1)
-  assert.equal(refreshed.refreshCount, 1)
+    const pulled = await worker.request('quota.getState')
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(pulled), 'utf8') <= main.MAX_IPC_RESPONSE_BYTES
+    )
+    assert.equal(pulled.lastError?.code, 'output_limit')
 
-  // The committed record, not the delayed snapshot, is what a later read sees.
-  const latest = await worker.request('quota.getState')
-  assert.equal(latest.sequence, 1)
-  assert.equal(latest.refreshCount, 1)
-  assert.equal(worker.posts.at(-1)?.payload.sequence, 1)
+    const stored = JSON.stringify(host.data().storage)
+    assert.equal(stored.includes('oversize-user-0@example.test'), false)
+    assert.equal(stored.includes('Oversize Org 0'), false)
 
-  assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('unload during in-flight refresh cancels cleanly without refresh error or post', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-unload-'))
+  try {
+    const slowOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-slow',
+      `#!${process.execPath}
+setTimeout(() => {}, 10000);
+`
+    )
+
+    const host = mockHost({ settings: { ompExecutablePath: slowOmp } })
+    const worker = await mountWorker(main, { host })
+    await worker.request('quota.getState')
+    const statusCallsBefore = worker.host.callsOf('statusBar.update').length
+    const postsBefore = worker.posts.length
+
+    const refreshPromise = worker.request('quota.refresh')
+    await new Promise((r) => setTimeout(r, 40))
+    await worker.deactivate()
+
+    const cancelledRes = await refreshPromise
+    assert.equal(cancelledRes.hasSnapshot, false)
+    assert.equal(cancelledRes.lastError, null)
+    assert.equal(worker.posts.length, postsBefore)
+    assert.equal(worker.host.callsOf('statusBar.update').length, statusCallsBefore)
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('overlapping pin and refresh preserve pin across refresh, and fresh empty state is distinct from error', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'omp-worker-overlap-'))
+  try {
+    let mode: 'empty' | 'full' = 'empty'
+    const emptyRaw = {
+      generatedAt: BASE_EPOCH,
+      reports: [],
+      accountsWithoutUsage: [],
+      disabledCredentials: []
+    }
+    const fullRaw = buildRealisticOmpRawEnvelope({ refreshCount: 0 })
+    const flagFile = path.join(tmpDir, 'mode.txt')
+    const fakeOmp = await createFakeOmpScript(
+      tmpDir,
+      'omp-overlap',
+      `#!${process.execPath}
+const fs = require('node:fs');
+const mode = fs.existsSync(${JSON.stringify(flagFile)}) ? 'full' : 'empty';
+const payload = mode === 'empty' ? ${JSON.stringify(emptyRaw)} : ${JSON.stringify(fullRaw)};
+setTimeout(() => process.stdout.write(JSON.stringify(payload)), 30);
+`
+    )
+
+    const host = mockHost({ settings: { ompExecutablePath: fakeOmp } })
+    const worker = await mountWorker(main, { host })
+
+    // Fresh empty state succeeds with hasSnapshot: true, 0 reports, no error
+    const emptyRes = await worker.request('quota.refresh')
+    assert.equal(emptyRes.hasSnapshot, true)
+    assert.equal(emptyRes.lastError, null)
+    assert.equal(emptyRes.evaluated?.reports.length, 0)
+
+    mode = 'full'
+    await createFakeOmpScript(tmpDir, 'mode.txt', mode)
+    const fullRes = await worker.request('quota.refresh')
+    const alice = fullRes.evaluated!.reports.find(
+      (r) => r.metadata.email === 'alice@example.test' && r.metadata.orgId === 'org-shared-1'
+    )!
+
+    // Overlap setPin + refresh
+    const [pinRes, refreshRes] = await Promise.all([
+      worker.request('quota.setPin', { pinKey: alice.pinKey }),
+      worker.request('quota.refresh')
+    ])
+    assert.ok(pinRes.sequence !== refreshRes.sequence)
+    assert.equal(refreshRes.evaluated?.pinnedKey, alice.pinKey)
+
+    await worker.deactivate()
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('panel.check.ts defaultState isolates check from invoking real host OMP', async () => {
+  const host = mockHost(panelCheck.defaultState)
+  const worker = await mountWorker(main, { host })
+  const res = await worker.request('quota.refresh')
+  assert.equal(res.hasSnapshot, false)
+  assert.equal(res.lastError?.code, 'missing_binary')
   await worker.deactivate()
 })
