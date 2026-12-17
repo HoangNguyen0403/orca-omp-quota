@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "omp-quota",
+  "name": "OMP Quota (Synthetic)",
+  "version": "0.1.0",
+  "description": "Standalone synthetic-only Orca prototype for OMP quota inspection and status pinning.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "omp-quota",
+        "title": "OMP Quota (Synthetic)",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh",
+        "title": "OMP Quota (Synthetic): Refresh Snapshot"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "omp-quota-status",
+        "text": "OMP Synthetic: --",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "OMP Quota (Synthetic prototype) — click to refresh synthetic snapshot; open details in sidebar",
+        "command": "refresh"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
